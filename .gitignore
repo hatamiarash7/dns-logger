@@ -1,0 +1,26 @@
+# Build output
+.output/
+dns_logger
+
+# Generated headers
+vmlinux.h
+
+# Object files
+*.o
+*.ko
+
+# Editor / IDE
+.vscode/
+*.swp
+*.swo
+*~
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Debug / logs
+*.log
+core
+core.*
