@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 // DNS Logger - eBPF kernel-side program (Kernel 6.x CO-RE)
 //
 // Hooks:
@@ -388,4 +388,4 @@ int dns_socket_filter(struct __sk_buff *skb) {
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-char LICENSE[] SEC("license") = "GPL";
+char LICENSE[] SEC("license") = "MIT";
