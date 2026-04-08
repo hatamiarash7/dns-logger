@@ -18,8 +18,8 @@ An eBPF-based DNS logger that captures all DNS requests and responses on a Linux
 ┌───────────────────────────────────────────────────┐
 │                   Kernel Space                    │
 │                                                   │
-│  kprobe/udp_sendmsg ──┐                           │
-│  kprobe/udp_recvmsg ──┼─► pid_map (LRU hash)      │
+│  kprobe/udp_sendmsg ───┐                          │
+│  kprobe/udp_recvmsg ───┼─► pid_map (LRU hash)     │
 │                        │   key: flow 4-tuple      │
 │                        │   val: PID/TID/comm      │
 │                        │                          │
