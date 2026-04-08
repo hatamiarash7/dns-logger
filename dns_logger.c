@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 // DNS Logger - User-space loader and event printer
 
 #include <arpa/inet.h>
