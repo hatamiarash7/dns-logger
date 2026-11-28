@@ -4,6 +4,7 @@ dns_logger
 
 # Generated headers
 vmlinux.h
+vmlinux.*.tmp
 
 # Object files
 *.o
