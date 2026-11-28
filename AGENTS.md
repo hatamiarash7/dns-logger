@@ -2,15 +2,13 @@
 
 ## Build and verification
 
-- On a fresh checkout, run `make vmlinux` **before** `make`: `vmlinux.h` is ignored and has no automatic generation rule. Generation reads `/sys/kernel/btf/vmlinux`; Linux with BTF, a BPF-capable Clang, `bpftool`, and libbpf/libelf/zlib development libraries are required (package commands in `README.md`).
-- `make` builds the BPF object, generates `.output/dns_logger.skel.h`, then compiles the userspace loader with that header force-included. For kernel-side compilation only: `make .output/dns_logger.bpf.o`.
-- Treat `vmlinux.h`, `.output/`, and `dns_logger` as generated artifacts. `make clean` removes the latter two but preserves `vmlinux.h`.
-- `make format` formats both C sources using `.clang-format`. `.clang-tidy` supplies checks, but there is no Makefile lint target, automated test suite, or CI workflow.
-- Compilation alone does not validate BPF loading or attachment. Runtime verification requires root: `sudo ./dns_logger` (all interfaces) or `sudo ./dns_logger <interface>` while generating UDP DNS traffic; see `README.md` for usage and capture limitations.
+- Plain `make` shows help. `make build` generates `vmlinux.h` if missing, compiles the BPF object, generates the skeleton, and builds the loader. `make vmlinux` explicitly refreshes the header from `BTF` (default `/sys/kernel/btf/vmlinux`). Pass `CLANG`, `ARCH`, and `BPFTOOL` to override build tools/target. Keep generated `vmlinux.h`, `.output/`, and `dns_logger` out of source changes. `make clean` preserves `vmlinux.h`.
+- `make test` and `make test-sanitize` exercise userspace without BTF, libbpf, or root. `make format-check lint` checks handwritten BPF and userspace C; `make format` applies the style. CI uses LLVM 19 tools.
+- Compiling does not validate BPF verification or attachment. Run `sudo make smoke` on a privileged VM with IPv4 and IPv6 loopback and port 53 free. The smoke test checks capture, attribution, and loopback deduplication for all four IP/transport combinations.
 
 ## Cross-file and BPF constraints
 
-- `struct dns_event` and its size constants are duplicated in `dns_logger.bpf.c` and `dns_logger.c`; keep fields, padding, and array sizes identical. Userspace casts ring-buffer bytes directly. Addresses retain network byte order; ports and decoded DNS scalar fields use host byte order.
-- Preserve constant-size packet-read fallbacks, bounded loops, and index guards in BPF code. Every successful ring-buffer reservation must end in submit or discard.
-- `dns_payload_len` is the successfully copied size bucket (at most 512 bytes), not the original DNS message length. Question parsing reads separately from the SKB; switching it to the captured payload alone can lose data even for messages below 512 bytes.
-- The loader needs both skeleton attachment for kprobes and explicit `SO_ATTACH_BPF` on an `AF_PACKET` socket for `dns_socket_filter`. Events arrive through the ring buffer, not socket reads; the filter returns zero after submitting them. An interface argument binds only the capture socket.
+- `event.h` defines the attribution-ring ABI: addresses are wire bytes; ports and scalar fields use host byte order. Include `vmlinux.h` before it in BPF and `<linux/types.h>` before it in userspace. Preserve event size assertions and canonical IPv4 padding so tuple hashes match.
+- `dns_logger.bpf.c` contains port filtering and outbound attribution only. Keep link/IP/extension header support aligned with `dns_parse_packet` in `wire.c`, which validates transport lengths before DNS parsing or TCP reassembly.
+- Use classic packet loads in the socket filter, with absolute loads for the untagged Ethernet IP headers. Linux 5.8 does not expose direct `data`/`data_end` access or `bpf_skb_load_bytes` to this program type. A filter can load successfully yet receive no packets, so run the smoke test when changing loads. Accepted frames arrive in the memory-mapped `TPACKET_V3` ring; rejected frames return zero.
+- The loader attaches the socket filter with `SO_ATTACH_BPF` and attaches attribution kprobes individually. Attribution events are separate, scoped by network namespace, and only applied to recent outgoing tuples. Missing attribution must not prevent packet capture.

@@ -1,147 +1,106 @@
 # DNS Logger
 
-An eBPF-based DNS logger that captures all DNS requests and responses on a Linux system. It logs the originating process, full DNS query/response details, and timestamps — in real time with zero packet copies to userspace.
-
-## Features
-
-- **Process identification** — PID, TID, and process name for every DNS query via kprobe correlation
-- **Full DNS parsing** — query name, type (A, AAAA, CNAME, HTTPS, …), class, and response code
-- **Answer decoding** — A/AAAA addresses, CNAME targets, TTLs for each answer record
-- **DNS header flags** — QR, OPCODE, RCODE, AA, TC, RD, RA, AD, CD
-- **Bidirectional capture** — both outgoing queries and incoming responses (works alongside a local DNS server)
-- **CO-RE (Compile Once – Run Everywhere)** — uses BTF and vmlinux.h, portable across kernel versions
-- **Kernel 6.x** — takes advantage of modern BPF features (bounded loops, ring buffer, LRU hash maps)
-
-## Architecture
-
-```text
-┌───────────────────────────────────────────────────┐
-│                   Kernel Space                    │
-│                                                   │
-│  kprobe/udp_sendmsg ───┐                          │
-│  kprobe/udp_recvmsg ───┼─► pid_map (LRU hash)     │
-│                        │   key: flow 4-tuple      │
-│                        │   val: PID/TID/comm      │
-│                        │                          │
-│  socket filter ────────┼─► DNS packet parsing     │
-│    (AF_PACKET)         │   + pid_map lookup       │
-│                        │                          │
-│                        └─► dns_events (ring buf)  │
-└─────────────────────────────┬─────────────────────┘
-                              │
-┌─────────────────────────────▼────────────────────┐
-│                   User Space                     │
-│                                                  │
-│  dns_logger (loader)                             │
-│  - ring buffer polling                           │
-│  - QNAME wire-format → dotted notation           │
-│  - answer record decoding (A/AAAA/CNAME)         │
-│  - human-readable output                         │
-└──────────────────────────────────────────────────┘
-```
+DNS Logger is a Linux eBPF tool for observing **unencrypted UDP and TCP DNS on
+port 53**, over IPv4 or IPv6. It logs the questions, response headers, and answer
+records visible on the selected network interface, with best-effort attribution
+for locally sent traffic. It does not trace application resolver calls.
 
 ## Requirements
 
-- Linux kernel ≥ 5.8 (BTF support required; tested on 6.12)
-- `clang` ≥ 11 (with BPF target)
-- `bpftool`
-- `libbpf-dev`
-- `libelf-dev`
-- `zlib1g-dev`
+- A Linux **5.8 or newer** kernel with BPF, kernel BTF, kprobes and `AF_PACKET`
+  enabled. IPv6 capture requires IPv6 support. Kernel configuration, privileges,
+  and distribution patches matter in addition to the version. The privileged
+  smoke test passed on x86-64 with Linux `5.8.0-050800-generic` and
+  `6.12.118+deb13-amd64`.
+- A C compiler, GNU Make, `clang` with its BPF target, `bpftool`, and development
+  packages for libbpf **1.x**, libelf, and zlib. Build on the target architecture;
+  x86-64 is runtime-tested.
+- Root privileges for capture. Unprivileged tests need Python 3; formatting and
+  lint use LLVM 19 tools in CI.
 
-### Debian/Ubuntu
-
-```bash
-sudo apt install clang llvm libbpf-dev libelf-dev zlib1g-dev linux-tools-common bpftool
-```
-
-### Fedora
+On Debian:
 
 ```bash
-sudo dnf install clang llvm libbpf-devel elfutils-libelf-devel zlib-devel bpftool
+sudo apt install build-essential clang llvm bpftool libbpf-dev libelf-dev zlib1g-dev
 ```
 
-## Building
+On Ubuntu, use the distribution's `linux-tools` package providing `bpftool`; on
+Fedora, install `gcc make clang llvm bpftool libbpf-devel elfutils-libelf-devel
+zlib-devel`.
 
-Generate `vmlinux.h` from the running kernel's BTF (one-time):
+## Build and run
+
+Run `make` or `make help` to list the available targets.
 
 ```bash
-make vmlinux
+make build
+sudo ./dns_logger                # all interfaces in the current network namespace
+sudo ./dns_logger eth0           # one interface
+sudo ./dns_logger --json lo      # one JSON object per DNS message
 ```
 
-Build the project:
+`make build` generates `vmlinux.h` from `/sys/kernel/btf/vmlinux` if it is missing.
+Use `make vmlinux` to refresh it, or `make vmlinux BTF=/path/to/btf` to use a
+different build-time BTF file. CO-RE still needs matching BTF at runtime. On a
+machine where `clang` on `PATH` does not provide the BPF target, use
+`make build CLANG=clang-19`. `BPFTOOL` is also overridable.
+
+Output goes to stdout. Startup messages, errors, and shutdown counters go to
+stderr, so redirected JSON Lines can be parsed directly. In JSON mode, `process`
+is either `{pid, tid, comm}` or `null`; `response` represents the DNS QR bit, and
+`direction` describes the packet capture (`IN`/`OUT`), independently of QR.
+On loopback only the outgoing copy is logged, for both queries and responses.
+Socket timestamps are Unix time; for TCP they reflect the packet that completed
+the message in the logger. Text mode shows local time.
+
+The logger decodes A, AAAA, and CNAME values. For other answer types it shows the
+record's name, numeric type, class (JSON), TTL, and RDATA length. Authority and
+additional counts come from the header; those sections are not decoded. At most
+64 questions and 64 answers are printed per message. Partial decoding and
+malformed records are marked in output. Treat DNS logs as sensitive data.
+
+## Capture and attribution limits
+
+- The BPF socket filter sends matching Ethernet-style frames to a memory-mapped
+  `TPACKET_V3` capture ring. It does not parse DNS in the kernel. Userspace skips
+  pure TCP ACKs and decodes DNS messages directly from the capture buffer when
+  possible. This avoids a per-packet receive syscall; it is not a zero-copy
+  guarantee.
+- UDP kprobes observe the tuple after the kernel has chosen the local port and
+  addresses, including with `sendto()` on an unconnected socket. A TCP send
+  kprobe observes the socket tuple. Attribution uses recent sends in the same
+  network namespace, not a guaranteed packet-to-thread identity. Incoming traffic
+  has no attributed process; NAT, socket sharing, delayed sends, and unavailable
+  probes can also leave attribution unknown. A local resolver's outbound packet
+  may show the resolver, not the original application.
+- TCP reassembly starts only after a SYN in that direction. It handles split
+  length prefixes, multiple messages in one segment, retransmissions, and small
+  out-of-order gaps. It keeps at most 1,024 directional flows, a 60-second idle
+  limit, and up to four queued out-of-order segments totaling 16 KiB per flow.
+  Each message may be up to 65,535 bytes. Capture loss, table eviction, and
+  connections already active at startup can leave streams undecodable.
+- On bridges, tunnels, or routed hosts, the same traffic may be visible at more
+  than one capture point. Bind to a specific interface if that matters.
+- DNS over HTTPS, TLS, or QUIC, non-port-53 DNS, IP fragments, IPv6 jumbograms,
+  and non-Ethernet link-layer formats are outside the capture scope. The filter
+  handles up to two VLAN tags and four supported IPv6 extension headers.
+- Shutdown reports capture-ring drops, attribution-ring drops, TCP limit/framing
+  failures, rejected captured frames, and malformed decoded messages. These are
+  not counts of all DNS traffic outside the capture scope.
+
+## Tests and development
 
 ```bash
-make
+make test              # packet parser, DNS decoder, TCP reassembly and JSON Lines
+make test-sanitize     # same tests with AddressSanitizer and UndefinedBehaviorSanitizer
+make format-check lint # check handwritten userspace, BPF and test C code
+make format            # apply the configured C style
+sudo make smoke        # privileged load, attach, capture, decode and attribution test
 ```
 
-## Usage
-
-Run as root (required for BPF and raw sockets):
-
-```bash
-sudo ./dns_logger
-```
-
-Bind to a specific interface:
-
-```bash
-sudo ./dns_logger eth0
-```
-
-### Example output
-
-```text
-──────────────────────────────────────────────────────────
-  Time:      2026-04-08 14:02:56.363102
-  Direction: OUT  |  QUERY
-  PID:       12345     TID: 12345     Comm: dig
-  127.0.0.1:43144 -> 1.1.1.1:53  (UDP)
-  TxnID:     0xadf3
-  Opcode:    QUERY (0)    RCODE: NOERROR (0)
-  Flags:     AA=0 TC=0 RD=1 RA=0 AD=0 CD=0
-  Counts:    QD=1 AN=0 NS=0 AR=0
-  Query:     google.com  A IN
-──────────────────────────────────────────────────────────
-  Time:      2026-04-08 14:02:56.370218
-  Direction: IN   |  RESPONSE
-  PID:       12345     TID: 12345     Comm: dig
-  1.1.1.1:53 -> 127.0.0.1:43144  (UDP)
-  TxnID:     0xadf3
-  Opcode:    QUERY (0)    RCODE: NOERROR (0)
-  Flags:     AA=0 TC=0 RD=1 RA=1 AD=0 CD=0
-  Counts:    QD=1 AN=1 NS=0 AR=0
-  Query:     google.com  A IN
-    Answer: A 142.250.80.46 (TTL 300)
-```
-
-## Project structure
-
-```text
-dns_logger.bpf.c   # eBPF kernel-side program (kprobes + socket filter)
-dns_logger.c        # User-space loader, event printer, answer decoder
-Makefile            # Build system (clang → bpftool → gcc pipeline)
-vmlinux.h           # Kernel type definitions (generated from BTF)
-```
-
-## How it works
-
-1. **kprobes** on `udp_sendmsg` and `udp_recvmsg` capture PID/TID/comm for processes making DNS calls, keyed by the UDP flow 4-tuple (saddr, daddr, sport, dport) in an LRU hash map.
-
-2. A **socket filter** attached to an `AF_PACKET` raw socket inspects every UDP packet on port 53. It parses the DNS header, question section (QNAME + QTYPE/QCLASS), and copies the raw DNS payload into a ring buffer event.
-
-3. The socket filter correlates each packet with the PID map using the flow 4-tuple, attaching process information to the event.
-
-4. **User-space** polls the ring buffer, decodes wire-format QNAMEs to dotted notation, parses answer records (A, AAAA, CNAME), and prints human-readable output.
-
-## Limitations
-
-- **UDP only** — DNS over TCP, DoH, and DoT are not captured
-- **IPv4 only** — IPv6 packets are not parsed (could be extended)
-- **PID=0 for server responses** — when a DNS server process sends a response, the kprobe context may not match the server's PID
-- **Loopback duplication** — queries to `127.0.0.1` may appear twice (OUT + IN) since both directions are visible on `lo`
-
----
+Run the smoke test in a VM with working IPv4 and IPv6 loopback and port 53 free
+on `127.0.0.1` and `::1`. It uses local, controlled traffic only. Hosted CI checks
+builds and unprivileged tests; it does not certify runtime kernel support.
 
 ## Support 💛
 
@@ -151,16 +110,8 @@ vmlinux.h           # Kernel type definitions (generated from BTF)
 
 <div><a href="https://payping.ir/@hatamiarash7"><img src="https://cdn.payping.ir/statics/Payping-logo/Trust/blue.svg" height="128" width="128"></a></div>
 
-## Contributing 🤝
+## Contributing
 
-Don't be shy and reach out to us if you want to contribute 😉
-
-1. Fork it!
-2. Create your feature branch: `git checkout -b my-new-feature`
-3. Commit your changes: `git commit -am 'Add some feature'`
-4. Push to the branch: `git push origin my-new-feature`
-5. Submit a pull request
-
-## Issues
-
-Each project may have many problems. Contributing to the better development of this project by reporting them. 👍
+Issues and pull requests are welcome. For a capture problem, include the kernel
+release, interface type, DNS transport, and startup diagnostics. Strip private
+DNS names and addresses from any logs you share.
