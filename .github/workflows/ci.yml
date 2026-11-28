@@ -1,0 +1,35 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 clang-format-19 clang-tidy-19 libbpf-dev libelf-dev linux-tools-common linux-tools-generic zlib1g-dev
+      - name: Build BPF and loader
+        run: |
+          set -eu
+          if test -x "/usr/lib/linux-tools/$(uname -r)/bpftool"; then
+            bpftool="/usr/lib/linux-tools/$(uname -r)/bpftool"
+          else
+            bpftool="$(find /usr/lib/linux-tools -name bpftool -type f | sort -V | tail -n1)"
+          fi
+          test -x "$bpftool"
+          make -j2 build CLANG=clang-19 BPFTOOL="$bpftool"
+          ./dns_logger --help
+          if ./dns_logger --definitely-not-a-valid-option; then
+            exit 1
+          fi
+      - name: Format, lint and test
+        run: make CLANG=clang-19 CLANG_FORMAT=clang-format-19 CLANG_TIDY=clang-tidy-19 format-check lint test test-sanitize

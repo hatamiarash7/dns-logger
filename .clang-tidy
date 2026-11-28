@@ -11,17 +11,21 @@ Checks: >
   readability-identifier-naming,
   readability-implicit-bool-conversion,
   readability-misleading-indentation,
+  readability-duplicate-include,
   readability-redundant-declaration,
   -bugprone-easily-swappable-parameters,
   -bugprone-reserved-identifier,
   -cert-dcl37-c,
   -cert-dcl51-cpp,
+  -cert-err33-c,
   -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
   -misc-include-cleaner,
   -misc-no-recursion,
   -performance-no-int-to-ptr
 
-WarningsAsErrors: ""
+# Output is checked via fflush at the packet-block boundary rather than on
+# each stdio call, and diagnostics can't usefully report stderr failures.
+WarningsAsErrors: '*'
 
 CheckOptions:
   - key: readability-identifier-naming.FunctionCase
@@ -36,4 +40,6 @@ CheckOptions:
     value: lower_case
 
 FormatStyle: file
-HeaderFilterRegex: '.*\.h$'
+HeaderFilterRegex: '(^|/)(event|wire|stream|output)\.h$'
+ExcludeHeaderFilterRegex: '(^|/)(vmlinux|dns_logger\.skel)\.h$'
+SystemHeaders: false
