@@ -8,6 +8,20 @@ permissions:
   contents: read
 
 jobs:
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the amd64 image and verify its entrypoint
+        run: |
+          docker compose config --quiet
+          docker compose build
+          docker run --rm --network none --cap-drop ALL dns-logger:local --help
+          status=0
+          docker run --rm --network none --cap-drop ALL dns-logger:local --invalid || status=$?
+          test "$status" -eq 1
+
   checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
