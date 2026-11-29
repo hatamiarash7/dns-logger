@@ -9,7 +9,9 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 
 
@@ -85,7 +87,70 @@ def exercise(servers):
     return expected
 
 
-def main():
+class Collector:
+    """Capture forwarded lines independently of the logger's local stdout."""
+
+    def __init__(self, transport):
+        self.transport = transport
+        self.records = []
+        self.errors = []
+        self.stopping = threading.Event()
+        self.socket = None
+        self.thread = None
+        self.url = None
+
+    def __enter__(self):
+        if self.transport is None:
+            return self
+        kind = socket.SOCK_STREAM if self.transport == "tcp" else socket.SOCK_DGRAM
+        self.socket = socket.socket(socket.AF_INET, kind)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.settimeout(0.1)
+        if self.transport == "tcp":
+            self.socket.listen(1)
+        self.url = f"{self.transport}://127.0.0.1:{self.socket.getsockname()[1]}"
+        self.thread = threading.Thread(target=self.receive, daemon=True)
+        self.thread.start()
+        return self
+
+    def receive(self):
+        connection = None
+        pending = b""
+        try:
+            while not self.stopping.is_set():
+                try:
+                    if self.transport == "tcp" and connection is None:
+                        connection, _ = self.socket.accept()
+                        connection.settimeout(0.1)
+                    chunk = (connection or self.socket).recv(65535)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                if self.transport == "udp":
+                    assert chunk.endswith(b"\n"), chunk
+                    self.records.append(json.loads(chunk))
+                else:
+                    pending += chunk
+                    while b"\n" in pending:
+                        line, pending = pending.split(b"\n", 1)
+                        self.records.append(json.loads(line))
+            assert not pending, "incomplete forwarded TCP record"
+        except Exception as exc:
+            self.errors.append(exc)
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def __exit__(self, *_):
+        self.stopping.set()
+        if self.thread is not None:
+            self.thread.join(timeout=2)
+            assert not self.thread.is_alive(), "collector did not stop"
+            self.socket.close()
+
+
+def main(forward_transport=None, local=True):
     if os.geteuid() != 0:
         raise SystemExit("Run on a privileged test kernel as root (sudo make smoke).")
     servers = []
@@ -109,9 +174,15 @@ def main():
         with (
             tempfile.TemporaryFile(mode="w+") as output,
             open(f"/proc/self/fd/{output.fileno()}", "w") as writer,
+            Collector(forward_transport) as collector,
         ):
+            command = ["./dns_logger", "--json", "lo"]
+            if collector.url:
+                command += ["--forward", collector.url]
+                if local:
+                    command += ["--stdout"]
             with subprocess.Popen(
-                ["./dns_logger", "--json", "lo"],
+                command,
                 stdout=writer,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -138,6 +209,23 @@ def main():
                     deadline = time.monotonic() + 5
                     events = []
                     while time.monotonic() < deadline:
+                        if not local:
+                            assert not collector.errors, collector.errors
+                            events = [
+                                item
+                                for item in collector.records
+                                if item["id"] in expected
+                            ]
+                            if len(events) >= 2 * len(expected):
+                                time.sleep(0.15)
+                                events = [
+                                    item
+                                    for item in collector.records
+                                    if item["id"] in expected
+                                ]
+                                break
+                            time.sleep(0.02)
+                            continue
                         offset = output.tell()
                         line = output.readline()
                         if not line.endswith("\n"):
@@ -188,8 +276,28 @@ def main():
                         _, stderr = logger.communicate()
                     print("".join(diagnostics) + stderr, end="")
                 assert logger.returncode == 0
+                if not local:
+                    output.seek(0)
+                    assert output.read() == "", (
+                        "remote-only mode wrote DNS records to stdout"
+                    )
+                if collector.url:
+                    deadline = time.monotonic() + 2
+                    while (
+                        len(collector.records) < len(events)
+                        and time.monotonic() < deadline
+                    ):
+                        time.sleep(0.02)
+                    assert not collector.errors, collector.errors
+                    assert all(item["id"] != 999 for item in collector.records)
+                    forwarded = [
+                        item for item in collector.records if item["id"] in expected
+                    ]
+                    assert forwarded == events, (forwarded, events)
+                    assert "socket_accepted_records=" in stderr, stderr
         print(
-            f"Privileged IPv4/IPv6 UDP/TCP and process-attribution smoke test passed ({os.uname().release})"
+            f"Privileged IPv4/IPv6 UDP/TCP and process-attribution smoke test passed "
+            f"(forwarding={forward_transport or 'disabled'}, local={local}, {os.uname().release})"
         )
     finally:
         for _, _, _, server in servers:
@@ -197,4 +305,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 2 or (
+        len(sys.argv) == 2 and sys.argv[1] not in ("udp", "tcp", "tcp-only")
+    ):
+        raise SystemExit("Usage: smoke.py [udp|tcp|tcp-only]")
+    mode = sys.argv[1] if len(sys.argv) == 2 else None
+    main("tcp" if mode == "tcp-only" else mode, local=mode != "tcp-only")

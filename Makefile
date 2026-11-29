@@ -103,6 +103,9 @@ $(OUTPUT)/forward-sanitize: tests/forward.c $(CORE_SRC) $(HEADERS) | $(OUTPUT)
 .PHONY: smoke
 smoke: dns_logger ## Run the privileged loopback capture and attribution test
 	$(PYTHON) tests/smoke.py
+	$(PYTHON) tests/smoke.py udp
+	$(PYTHON) tests/smoke.py tcp
+	$(PYTHON) tests/smoke.py tcp-only
 
 .PHONY: format
 format: ## Format handwritten C sources and headers
