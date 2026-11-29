@@ -41,6 +41,10 @@ build: dns_logger ## Build the BPF program and userspace loader
 .PHONY: all
 all: build ## Build the logger (alias for build)
 
+.PHONY: udp-receiver
+udp-receiver: ## Print UDP messages forwarded to 127.0.0.1:5170
+	@$(PYTHON) tests/udp_receiver.py
+
 $(OUTPUT):
 	mkdir -p $@
 
