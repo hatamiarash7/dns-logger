@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 
 def message(txid, name, response):
@@ -150,8 +151,8 @@ class Collector:
             self.socket.close()
 
 
-def main(forward_transport=None, local=True):
-    if os.geteuid() != 0:
+def main(forward_transport=None, local=True, container=False):
+    if not container and os.geteuid() != 0:
         raise SystemExit("Run on a privileged test kernel as root (sudo make smoke).")
     servers = []
     try:
@@ -176,7 +177,21 @@ def main(forward_transport=None, local=True):
             open(f"/proc/self/fd/{output.fileno()}", "w") as writer,
             Collector(forward_transport) as collector,
         ):
-            command = ["./dns_logger", "--json", "lo"]
+            command = ["./dns_logger"]
+            if container:
+                container_name = f"dns-logger-smoke-{uuid.uuid4().hex}"
+                command = [
+                    "docker",
+                    "compose",
+                    "run",
+                    "--rm",
+                    "-T",
+                    "--interactive=false",
+                    "--name",
+                    container_name,
+                    "dns-logger",
+                ]
+            command += ["--json", "lo"]
             if collector.url:
                 command += ["--forward", collector.url]
                 if local:
@@ -189,7 +204,7 @@ def main(forward_transport=None, local=True):
             ) as logger:
                 diagnostics = []
                 try:
-                    deadline = time.monotonic() + 5
+                    deadline = time.monotonic() + (30 if container else 5)
                     with selectors.DefaultSelector() as selector:
                         selector.register(logger.stderr, selectors.EVENT_READ)
                         ready = b""
@@ -268,7 +283,14 @@ def main(forward_transport=None, local=True):
                             assert event["answers"][0]["value"] == "192.0.2.42", event
                 finally:
                     if logger.poll() is None:
-                        logger.send_signal(signal.SIGINT)
+                        if container:
+                            subprocess.run(
+                                ["docker", "stop", "--timeout", "4", container_name],
+                                stdout=subprocess.DEVNULL,
+                                check=False,
+                            )
+                        else:
+                            logger.send_signal(signal.SIGINT)
                     try:
                         _, stderr = logger.communicate(timeout=5)
                     except subprocess.TimeoutExpired:
@@ -306,8 +328,11 @@ def main(forward_transport=None, local=True):
 
 if __name__ == "__main__":
     if len(sys.argv) > 2 or (
-        len(sys.argv) == 2 and sys.argv[1] not in ("udp", "tcp", "tcp-only")
+        len(sys.argv) == 2 and sys.argv[1] not in ("udp", "tcp", "tcp-only", "docker")
     ):
-        raise SystemExit("Usage: smoke.py [udp|tcp|tcp-only]")
+        raise SystemExit("Usage: smoke.py [udp|tcp|tcp-only|docker]")
     mode = sys.argv[1] if len(sys.argv) == 2 else None
-    main("tcp" if mode == "tcp-only" else mode, local=mode != "tcp-only")
+    if mode == "docker":
+        main(container=True)
+    else:
+        main("tcp" if mode == "tcp-only" else mode, local=mode != "tcp-only")
