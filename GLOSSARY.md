@@ -4,6 +4,10 @@ Language for observing DNS traffic and forwarding its records to log collectors.
 
 ## Language
 
+**Host capture**:
+
+Observation of DNS traffic on interfaces in the host's network namespace. Traffic confined to another network namespace's loopback interface is outside that scope.
+
 **DNS record**:
 
 A log entry describing an observed DNS message, including its decoded content and capture context. A DNS record is distinct from an individual resource record within a DNS answer.

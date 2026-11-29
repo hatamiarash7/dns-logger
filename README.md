@@ -59,6 +59,48 @@ additional counts come from the header; those sections are not decoded. At most
 64 questions and 64 answers are printed per message. Partial decoding and
 malformed records are marked in output. Treat DNS logs as sensitive data.
 
+## Run with Docker on a Linux host
+
+Use rootful Docker Engine on **Linux/amd64** with the kernel features listed
+above. The builder downloads a checksum-pinned x86 reference header; it does
+not need a compiler on the host, a generated `vmlinux.h`, or access to host BTF.
+The running container needs the host kernel's BTF at `/sys/kernel/btf/vmlinux`.
+
+```bash
+docker build -t dns-logger:local .
+docker run --rm --network host --read-only --security-opt no-new-privileges \
+  --cap-drop ALL --cap-add BPF --cap-add PERFMON --cap-add NET_RAW \
+  dns-logger:local
+```
+
+With Compose, `docker compose up --build` starts the same logger. Both commands
+default to text on stdout and all interfaces in the host network namespace.
+There is no listening port to publish. To select an interface or change the
+output, append the usual CLI arguments after the image name, or run
+`docker compose run --rm dns-logger --json lo`. Diagnostics stay on stderr.
+
+`BPF` loads the programs and maps, `PERFMON` enables tracing and kprobe perf
+events, and `NET_RAW` opens the packet socket. Host PID sharing and host volumes
+are unnecessary. Use a Docker seccomp profile that permits `bpf` and
+`perf_event_open` with these capabilities. Some distribution kernels (including
+Debian with `kernel.perf_event_paranoid=3`) deny perf events even with `PERFMON`.
+In that case the logger can capture packets but warns that attribution is
+unavailable. Use a host whose tracing policy allows the probes for full support.
+The Compose profile passed the live smoke test with Docker Engine 29.10.1 on
+Debian Linux `6.12.118+deb13-amd64` with `kernel.perf_event_paranoid=2`.
+
+To verify the running image, use a Linux test VM with free UDP and TCP port 53 on
+both `127.0.0.1` and `::1`, Python 3, and Docker Compose:
+
+```bash
+docker compose build
+python3 tests/smoke.py docker
+```
+
+The host harness generates the queries and checks that the container reports
+each query and response once, with the host sender's PID, for IPv4/IPv6 and
+UDP/TCP. Image build and CLI checks run separately in CI.
+
 ## Forward JSON to a collector
 
 Configure one raw JSON receiver with an explicit port:

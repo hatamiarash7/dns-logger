@@ -5,6 +5,7 @@
 - Plain `make` shows help. `make build` generates `vmlinux.h` if missing, compiles the BPF object, generates the skeleton, and builds the loader. `make vmlinux` explicitly refreshes the header from `BTF` (default `/sys/kernel/btf/vmlinux`). Pass `CLANG`, `ARCH`, and `BPFTOOL` to override build tools/target. Keep generated `vmlinux.h`, `.output/`, and `dns_logger` out of source changes. `make clean` preserves `vmlinux.h`.
 - `make test` and `make test-sanitize` exercise userspace without BTF, libbpf, or root. `make format-check lint` checks handwritten BPF and userspace C; `make format` applies the style. CI uses LLVM 19 tools.
 - Compiling does not validate BPF verification or attachment. Run `sudo make smoke` on a privileged VM with IPv4 and IPv6 loopback and port 53 free. The smoke test checks capture, attribution, and loopback deduplication for all four IP/transport combinations.
+- Verify the Docker runtime profile with `docker compose build` and `python3 tests/smoke.py docker` in a Linux/amd64 VM. Run Python on the host so its PID is the expected attribution. A `Listening` diagnostic alone does not verify that the host perf policy allowed kprobe attachment.
 
 ## Cross-file and BPF constraints
 
