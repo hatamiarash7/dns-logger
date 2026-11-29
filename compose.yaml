@@ -1,0 +1,11 @@
+services:
+  dns-logger:
+    build: .
+    image: dns-logger:local
+    platform: linux/amd64
+    network_mode: host
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [BPF, PERFMON, NET_RAW]
