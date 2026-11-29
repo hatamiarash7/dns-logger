@@ -16,11 +16,11 @@ BPF_CFLAGS  ?= -O2 -g
 BPF_FLAGS    = -target bpf -mcpu=v1 -D__TARGET_ARCH_$(ARCH) $(CPPFLAGS)
 LDLIBS      += -lbpf -lelf -lz
 
-CORE_SRC     = wire.c stream.c output.c
-HEADERS      = event.h wire.h stream.h output.h
+CORE_SRC     = wire.c stream.c output.c forward.c options.c
+HEADERS      = event.h wire.h stream.h output.h forward.h options.h
 USER_SRC     = dns_logger.c $(CORE_SRC)
 TEST_SRC     = tests/unit.c
-FORMAT_SRC   = $(USER_SRC) $(HEADERS) dns_logger.bpf.c $(TEST_SRC)
+FORMAT_SRC   = $(USER_SRC) $(HEADERS) dns_logger.bpf.c $(TEST_SRC) tests/forward.c
 
 .DEFAULT_GOAL := help
 .DELETE_ON_ERROR:
@@ -51,7 +51,7 @@ $(OUTPUT)/dns_logger.skel.h: $(OUTPUT)/dns_logger.bpf.o
 	$(BPFTOOL) gen skeleton $< > $@
 
 dns_logger: $(USER_SRC) $(HEADERS) $(OUTPUT)/dns_logger.skel.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(USER_SRC) $(LDFLAGS) $(LDLIBS) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -pthread $(USER_SRC) $(LDFLAGS) $(LDLIBS) -o $@
 
 ##@ Generation
 
@@ -73,21 +73,32 @@ force-vmlinux:
 check: format-check lint test test-sanitize ## Check formatting, lint C code, and run userspace tests with and without sanitizers
 
 $(OUTPUT)/unit: $(TEST_SRC) $(CORE_SRC) $(HEADERS) | $(OUTPUT)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(TEST_SRC) $(CORE_SRC) $(LDFLAGS) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -pthread $(TEST_SRC) $(CORE_SRC) $(LDFLAGS) -o $@
 
 .PHONY: test
-test: $(OUTPUT)/unit ## Run userspace unit and JSON Lines tests
+test: $(OUTPUT)/unit $(OUTPUT)/forward-test ## Run userspace unit, JSON Lines and forwarding tests
 	$(OUTPUT)/unit
 	$(PYTHON) tests/check_json.py $(OUTPUT)/unit
+	$(OUTPUT)/forward-test
+
+$(OUTPUT)/forward-test: tests/forward.c $(CORE_SRC) $(HEADERS) | $(OUTPUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -pthread tests/forward.c $(CORE_SRC) $(LDFLAGS) \
+		-Wl,--wrap=send -Wl,--wrap=getaddrinfo -o $@
 
 $(OUTPUT)/unit-sanitize: $(TEST_SRC) $(CORE_SRC) $(HEADERS) | $(OUTPUT)
 	$(CLANG) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
-		$(TEST_SRC) $(CORE_SRC) $(LDFLAGS) -o $@
+		-pthread $(TEST_SRC) $(CORE_SRC) $(LDFLAGS) -o $@
 
 .PHONY: test-sanitize
-test-sanitize: $(OUTPUT)/unit-sanitize ## Run userspace tests with address and undefined behavior sanitizers
+test-sanitize: $(OUTPUT)/unit-sanitize $(OUTPUT)/forward-sanitize ## Run userspace tests with address and undefined behavior sanitizers
 	$(OUTPUT)/unit-sanitize
 	$(PYTHON) tests/check_json.py $(OUTPUT)/unit-sanitize
+	$(OUTPUT)/forward-sanitize
+
+$(OUTPUT)/forward-sanitize: tests/forward.c $(CORE_SRC) $(HEADERS) | $(OUTPUT)
+	$(CLANG) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -pthread -fsanitize=address,undefined \
+		-fno-sanitize-recover=all tests/forward.c $(CORE_SRC) $(LDFLAGS) \
+		-Wl,--wrap=send -Wl,--wrap=getaddrinfo -o $@
 
 .PHONY: smoke
 smoke: dns_logger ## Run the privileged loopback capture and attribution test
@@ -105,7 +116,7 @@ format-check: ## Check C formatting without modifying files
 lint: $(OUTPUT)/dns_logger.skel.h ## Run clang-tidy on userspace, test, and BPF code
 	# The generated skeleton frees allocations through a libbpf call the analyzer cannot see.
 	$(CLANG_TIDY) --checks=-clang-analyzer-unix.Malloc dns_logger.c -- $(CPPFLAGS) $(CFLAGS) $(WARNINGS)
-	$(CLANG_TIDY) $(CORE_SRC) $(TEST_SRC) -- $(CPPFLAGS) $(CFLAGS) $(WARNINGS)
+	$(CLANG_TIDY) $(CORE_SRC) $(TEST_SRC) tests/forward.c -- $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -pthread
 	$(CLANG_TIDY) dns_logger.bpf.c -- $(BPF_FLAGS) $(BPF_CFLAGS) $(WARNINGS)
 
 ##@ Cleanup

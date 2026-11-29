@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0
+#include "options.h"
 #include "output.h"
 #include "stream.h"
 
 #include <arpa/inet.h>
 #include <bpf/bpf.h>
 #include <errno.h>
-#include <getopt.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <linux/if_ether.h>
@@ -47,6 +47,8 @@ struct logger {
   unsigned int block;
   uint32_t netns;
   bool json;
+  bool local;
+  struct dns_forward *forward;
   uint64_t malformed;
   uint64_t stream_drops;
   uint64_t bad_frames;
@@ -118,7 +120,31 @@ static const struct dns_owner *find_owner(const struct logger *logger, const str
 
 static void log_message(void *context, const uint8_t *data, size_t size) {
   struct message_context *message = context;
-  if (!dns_print_message(&message->capture, data, size)) {
+  struct logger *logger = message->logger;
+  bool valid = true;
+  if (logger->forward) {
+    char *text;
+    size_t length;
+    int result = dns_json_message(&message->capture, data, size, &text, &length, &valid);
+    if (result < 0) {
+      dns_forward_submit(logger->forward, NULL, 0);
+      // A serialization failure does not establish that the DNS message is malformed.
+      valid = true;
+    } else if (length) {
+      if (logger->local && logger->json) {
+        (void)fwrite(text, 1, length, stdout);
+      }
+      dns_forward_submit(logger->forward, text, length);
+    } else {
+      free(text);
+    }
+    if (logger->local && (!logger->json || result < 0)) {
+      valid = dns_print_message(&message->capture, data, size);
+    }
+  } else {
+    valid = dns_print_message(&message->capture, data, size);
+  }
+  if (!valid) {
     message->logger->malformed++;
   }
 }
@@ -206,8 +232,8 @@ static int capture_loop(struct logger *logger, int socket_fd) {
       process_block(logger, block, to_ns(realtime) - to_ns(monotonic));
       __atomic_store_n(&block->hdr.bh1.block_status, TP_STATUS_KERNEL, __ATOMIC_RELEASE);
       logger->block = (logger->block + 1) % PACKET_BLOCKS;
-      if (fflush(stdout) == EOF) {
-        return -errno;
+      if (logger->local && (fflush(stdout) == EOF || ferror(stdout))) {
+        return errno ? -errno : -EIO;
       }
     } else {
       result = poll(fds, sizeof(fds) / sizeof(fds[0]), 100);
@@ -283,11 +309,7 @@ static void attach_probe(struct bpf_program *program, struct bpf_link **link) {
   }
 }
 
-static void usage(FILE *file, const char *name) {
-  fprintf(file, "Usage: %s [--json] [interface|any]\n", name);
-}
-
-static int run_logger(bool json, int ifindex, const char *ifname) {
+static int run_logger(const struct dns_options *options, int ifindex, const char *ifname) {
   int rc = EXIT_FAILURE;
   struct logger *logger = calloc(1, sizeof(*logger));
   if (!logger) {
@@ -296,7 +318,8 @@ static int run_logger(bool json, int ifindex, const char *ifname) {
   }
   struct dns_logger_bpf *skel = NULL;
   int fd = -1;
-  logger->json = json;
+  logger->json = options->json;
+  logger->local = options->local;
   logger->streams = dns_stream_new();
   if (!logger->streams) {
     perror("Allocate TCP state");
@@ -345,6 +368,13 @@ static int run_logger(bool json, int ifindex, const char *ifname) {
     goto cleanup;
   }
 
+  if (options->forwarding) {
+    logger->forward = dns_forward_start(&options->forward);
+    if (!logger->forward) {
+      perror("Start JSON forwarding");
+      goto cleanup;
+    }
+  }
   fprintf(stderr, "Listening for UDP and TCP DNS on %s (Ctrl-C to stop)\n", ifname);
   err = capture_loop(logger, fd);
   if (err < 0) {
@@ -355,6 +385,11 @@ static int run_logger(bool json, int ifindex, const char *ifname) {
   print_stats(fd, bpf_map__fd(skel->maps.owner_drops), logger);
 
 cleanup:
+  if (logger->forward) {
+    struct dns_forward_stats stats;
+    dns_forward_stop(logger->forward, &stats);
+    dns_forward_print_stats(stderr, &stats);
+  }
   if (logger->packets) {
     (void)munmap(logger->packets, PACKET_RING_SIZE);
   }
@@ -369,26 +404,12 @@ cleanup:
 }
 
 int main(int argc, char **argv) {
-  static const struct option options[] = {
-      {"json", no_argument, NULL, 'j'}, {"help", no_argument, NULL, 'h'}, {0}};
-  bool json = false;
-  int opt;
-  while ((opt = getopt_long(argc, argv, "jh", options, NULL)) != -1) {
-    if (opt == 'h') {
-      usage(stdout, argv[0]);
-      return EXIT_SUCCESS;
-    }
-    if (opt != 'j') {
-      usage(stderr, argv[0]);
-      return EXIT_FAILURE;
-    }
-    json = true;
+  struct dns_options options;
+  int parsed = dns_options_parse(argc, argv, &options);
+  if (parsed != 0) {
+    return parsed > 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (argc - optind > 1) {
-    usage(stderr, argv[0]);
-    return EXIT_FAILURE;
-  }
-  const char *ifname = optind < argc ? argv[optind] : "any";
+  const char *ifname = options.interface;
   unsigned int ifindex = strcmp(ifname, "any") == 0 ? 0 : if_nametoindex(ifname);
   if (ifindex > INT_MAX || (ifindex == 0 && strcmp(ifname, "any") != 0)) {
     fprintf(stderr, "Unknown interface: %s\n", ifname);
@@ -402,5 +423,5 @@ int main(int argc, char **argv) {
     perror("Configure signal handlers");
     return EXIT_FAILURE;
   }
-  return run_logger(json, (int)ifindex, ifname);
+  return run_logger(&options, (int)ifindex, ifname);
 }
