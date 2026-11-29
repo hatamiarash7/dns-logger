@@ -82,12 +82,26 @@ output, append the usual CLI arguments after the image name, or run
 `BPF` loads the programs and maps, `PERFMON` enables tracing and kprobe perf
 events, and `NET_RAW` opens the packet socket. Host PID sharing and host volumes
 are unnecessary. Use a Docker seccomp profile that permits `bpf` and
-`perf_event_open` with these capabilities. Some distribution kernels (including
-Debian with `kernel.perf_event_paranoid=3`) deny perf events even with `PERFMON`.
-In that case the logger can capture packets but warns that attribution is
-unavailable. Use a host whose tracing policy allows the probes for full support.
-The Compose profile passed the live smoke test with Docker Engine 29.10.1 on
-Debian Linux `6.12.118+deb13-amd64` with `kernel.perf_event_paranoid=2`.
+`perf_event_open` with these capabilities.
+
+### Troubleshooting: kprobe `Permission denied`, but DNS records still appear
+
+If startup reports `failed to create kprobe ... perf event: Permission denied`
+for `trace_ipv4_send`, `trace_ipv6_send`, and `trace_tcp_send`, **DNS capture
+still works**. The packet socket captures queries and responses independently.
+Those three probes identify the local sender of IPv4 UDP, IPv6 UDP, and TCP
+messages. When all three fail to attach, records show `Process: unknown` in text
+or `"process": null` in JSON. If you only need DNS traffic logs, no change is needed.
+
+If you need sender names and PIDs, run `sysctl kernel.perf_event_paranoid` on
+the **Docker host**. On Debian, a value of `3` can deny these perf events even
+with `PERFMON`. The Compose profile passed the attribution smoke test with Docker
+Engine 29.10.1 on Debian Linux `6.12.118+deb13-amd64` at `2`. If your host
+policy permits that **host-wide** change, set it with
+`sudo sysctl -w kernel.perf_event_paranoid=2`, then run
+`docker compose restart dns-logger` so the logger retries the probes at startup.
+
+### Verify capture and process attribution
 
 To verify the running image, use a Linux test VM with free UDP and TCP port 53 on
 both `127.0.0.1` and `::1`, Python 3, and Docker Compose:
