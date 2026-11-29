@@ -45,7 +45,7 @@ different build-time BTF file. CO-RE still needs matching BTF at runtime. On a
 machine where `clang` on `PATH` does not provide the BPF target, use
 `make build CLANG=clang-19`. `BPFTOOL` is also overridable.
 
-Output goes to stdout. Startup messages, errors, and shutdown counters go to
+By default, output goes to stdout. Startup messages, errors, and shutdown counters go to
 stderr, so redirected JSON Lines can be parsed directly. In JSON mode, `process`
 is either `{pid, tid, comm}` or `null`; `response` represents the DNS QR bit, and
 `direction` describes the packet capture (`IN`/`OUT`), independently of QR.
@@ -58,6 +58,118 @@ record's name, numeric type, class (JSON), TTL, and RDATA length. Authority and
 additional counts come from the header; those sections are not decoded. At most
 64 questions and 64 answers are printed per message. Partial decoding and
 malformed records are marked in output. Treat DNS logs as sensitive data.
+
+## Forward JSON to a collector
+
+Configure one raw JSON receiver with an explicit port:
+
+```bash
+sudo ./dns_logger --forward udp://127.0.0.1:5170
+sudo ./dns_logger --forward tcp://collector.example:5170 eth0
+sudo ./dns_logger --forward 'tcp://[::1]:5170' --stdout --json lo
+```
+
+Forwarding always uses the existing JSON schema, regardless of `--json`. It sends
+every emitted DNS record, including queries, responses, and partially decoded
+records marked `malformed`. It does not create records for rejected packets.
+The JSON `transport`, addresses, and timestamps still describe the captured DNS
+traffic, not the forwarding connection. Operational diagnostics stay on stderr.
+
+Configuring `--forward` disables local DNS output unless `--stdout` is supplied.
+With `--stdout`, local output remains text unless `--json` is also set. Without a
+receiver, existing stdout behavior is unchanged. A slow optional stdout consumer
+can still block capture.
+
+The receiver must accept **one JSON object per UDP datagram**, or **newline-delimited
+JSON over a persistent TCP connection**. Both include a trailing newline. This is
+not syslog, Fluent Forward, or the Elasticsearch HTTP API. Use a compatible Fluent
+Bit or SIEM input; use a collector's output plugin for onward Elasticsearch
+ingestion. Connections are plain UDP/TCP, intended for a local collector or trusted
+private network; this version does not implement TLS or authentication.
+
+### Delivery and resource limits
+
+- `--forward-buffer-bytes N`: retained serialized-payload budget, including the
+  in-flight record; default **8,388,608** (8 MiB). Must be a positive integer no
+  larger than `SIZE_MAX / 2`. Bookkeeping is additionally capped at **4,096 records**.
+  On overflow, discard the oldest waiting records to favor new observations.
+  An in-flight record cannot be evicted; new arrivals are dropped if it prevents
+  admission. A record larger than the entire byte budget is dropped.
+- `--forward-udp-max-bytes N`: **512–60,000**, default **60,000**, including the
+  newline. Oversized records are counted and dropped, never truncated or split.
+  Large datagrams may undergo IP fragmentation; prefer TCP for large records.
+  Failed UDP sends are counted and not retried.
+- `--forward-drain-ms N`: shutdown drain time in milliseconds, default **2,000**;
+  zero discards pending records immediately. Remaining records are counted and
+  discarded at the deadline. Polling/scheduling can add a small completion delay.
+- Repeated `--forward`, missing/invalid ports, port **53**, incompatible tuning
+  flags, and tuning without a receiver are errors. Port 53 is prohibited so the
+  logger does not interpret its own forwarded JSON as DNS. Hostnames, IPv4, and
+  bracketed IPv6 literals are supported. DNS lookups for the receiver remain
+  ordinary captured DNS observations.
+
+Capture continues when a receiver is unavailable, even at startup. Forwarding
+uses an independent sender with background hostname resolution and no disk spool.
+TCP connection attempts time out after five seconds; failures retry with
+exponential backoff from one to 30 seconds. Hostnames are resolved again on
+reconnect, trying returned IPv4/IPv6 addresses. A pending TCP send with no progress
+for 30 seconds triggers reconnection. An uncertain in-flight record is discarded;
+its suffix is never sent on the next connection and it is not replayed.
+
+UDP resolution failures also retry with backoff; socket errors trigger address
+refresh. A healthy UDP socket neither detects a receiver outage nor automatically
+follows DNS changes. A stalled system resolver cannot block capture or shutdown;
+at most one independent resolver job remains pending for the sender.
+
+Neither protocol guarantees receiver delivery or durable storage. Shutdown
+counters distinguish `socket_accepted_records` and `socket_accepted_bytes` from
+delivery, and include offered records, connection/resolution failures, send
+errors, and drops by queue, size, serialization/allocation, send, and shutdown.
+Partial TCP writes count toward accepted bytes but not complete records. Runtime
+failure summaries are limited to one per five seconds; final totals are always
+printed on stderr.
+
+### Fluent Bit examples
+
+Start a UDP JSON input on loopback (Fluent Bit classic configuration):
+
+```ini
+[INPUT]
+    Name         udp
+    Listen       127.0.0.1
+    Port         5170
+    Format       json
+    Chunk_Size   64
+    Buffer_Size  64
+
+[OUTPUT]
+    Name         stdout
+    Match        *
+```
+
+For TCP, replace the input with:
+
+```ini
+[INPUT]
+    Name         tcp
+    Listen       127.0.0.1
+    Port         5170
+    Format       json
+    Chunk_Size   64
+    Buffer_Size  2048
+```
+
+These sizes are in KB. UDP's 64 KB receive buffer accommodates the default
+60,000-byte sender cap. TCP's 2 MiB buffer accommodates the current serializer's
+64-question/64-answer display limits, including escaped names and values; revisit
+it if those limits increase. Keep the output section to inspect records, or
+configure a Fluent Bit Elasticsearch/SIEM output with that system's credentials
+and ingestion settings. Bind a trusted-network interface instead of loopback only
+when remote access is intended.
+
+See the official [TCP input](https://docs.fluentbit.io/manual/data-pipeline/inputs/tcp)
+and [UDP input](https://docs.fluentbit.io/manual/data-pipeline/inputs/udp) documentation,
+and the agreed [forwarding design](docs/json-forwarding.md).
 
 ## Capture and attribution limits
 
@@ -91,11 +203,11 @@ malformed records are marked in output. Treat DNS logs as sensitive data.
 ## Tests and development
 
 ```bash
-make test              # packet parser, DNS decoder, TCP reassembly and JSON Lines
+make test              # parsers, reassembly, JSON, CLI and UDP/TCP forwarding
 make test-sanitize     # same tests with AddressSanitizer and UndefinedBehaviorSanitizer
 make format-check lint # check handwritten userspace, BPF and test C code
 make format            # apply the configured C style
-sudo make smoke        # privileged load, attach, capture, decode and attribution test
+sudo make smoke        # capture/attribution, plus UDP and TCP forwarding
 ```
 
 Run the smoke test in a VM with working IPv4 and IPv6 loopback and port 53 free
